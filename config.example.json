@@ -1,0 +1,7 @@
+{
+  "hevy": {
+    "api_key": "your-hevy-api-key-uuid-here"
+  },
+  "data_dir": "~/clawd/fitness",
+  "timezone": "Europe/London"
+}
