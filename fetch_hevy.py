@@ -10,7 +10,7 @@ import os
 import sys
 import argparse
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, List, Any
 import requests
 import pandas as pd
@@ -92,7 +92,7 @@ class HevyClient:
 
         # Estimate pages needed (page size = 10)
         total_pages = (total_count + 9) // 10
-        cutoff_date = datetime.utcnow() - timedelta(days=days_back)
+        cutoff_date = datetime.now(timezone.utc) - timedelta(days=days_back)
 
         while page <= total_pages:
             result = self.get_workouts(page=page, page_size=10)
@@ -206,12 +206,13 @@ def extract_muscle_groups(exercises: List[Dict], templates_map: Dict[str, Dict])
 def process_workouts(
     workouts: List[Dict],
     templates: List[Dict]
-) -> tuple[pd.DataFrame, Dict[str, Any], List[Dict]]:
+) -> tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any], List[Dict]]:
     """
     Process raw workouts into structured data.
     
     Returns:
-        - DataFrame for CSV storage
+        - DataFrame for workout summaries (CSV storage)
+        - DataFrame for detailed exercise sets
         - Summary dict for JSON
         - List of PRs
     """
@@ -219,6 +220,7 @@ def process_workouts(
     templates_map = {t.get("id"): t for t in templates}
 
     rows = []
+    exercise_rows = []
     prs = []
     exercise_stats = {}
 
@@ -251,15 +253,39 @@ def process_workouts(
             exercise_title = exercise.get("title", "Unknown")
             exercise_id = exercise.get("exercise_template_id")
             sets = exercise.get("sets", [])
+            
+            # Get exercise template details
+            template = templates_map.get(exercise_id, {})
+            exercise_type = template.get("muscle_group", "Unknown")
 
             volume = calculate_volume(sets)
             total_volume += volume
 
-            for set_data in sets:
+            for set_index, set_data in enumerate(sets, 1):
                 total_sets += 1
-                reps = set_data.get("reps", 0)
+                reps = set_data.get("reps", 0) or 0
                 weight = set_data.get("weight_kg")
+                distance_meters = set_data.get("distance_meters")
+                duration_seconds = set_data.get("duration_seconds")
+                rpe = set_data.get("rpe")  # Rate of Perceived Exertion
                 total_reps += reps
+
+                # Store detailed exercise set data
+                exercise_rows.append({
+                    "date": date.isoformat(),
+                    "workout_id": workout_id,
+                    "workout_title": title,
+                    "exercise": exercise_title,
+                    "exercise_id": exercise_id,
+                    "muscle_group": exercise_type,
+                    "set_index": set_index,
+                    "weight_kg": weight,
+                    "reps": reps,
+                    "distance_meters": distance_meters,
+                    "duration_seconds": duration_seconds,
+                    "rpe": rpe,
+                    "volume_kg": (weight * reps) if (weight and reps) else 0,
+                })
 
                 # Track personal records (max weight per exercise)
                 key = f"{exercise_title}_{exercise_id}"
@@ -298,10 +324,11 @@ def process_workouts(
         })
 
     df = pd.DataFrame(rows)
+    df_exercises = pd.DataFrame(exercise_rows)
     
     # Summarize latest workout
     latest = {
-        "timestamp": datetime.utcnow().isoformat() + "Z",
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "workouts_fetched": len(workouts),
         "total_volume": round(float(df["total_volume_kg"].sum()), 1) if len(df) > 0 else 0,
     }
@@ -313,16 +340,19 @@ def process_workouts(
             "latest_workout_title": latest_workout["title"],
         })
 
-    return df, latest, prs
+    return df, df_exercises, latest, prs
 
 
-def save_csv(df: pd.DataFrame, filepath: Path) -> None:
-    """Save workouts to CSV, avoiding duplicates."""
+def save_csv(df: pd.DataFrame, filepath: Path, unique_cols: List[str] = None) -> None:
+    """Save data to CSV, avoiding duplicates."""
+    if unique_cols is None:
+        unique_cols = ["workout_id"]
+    
     if filepath.exists():
         existing = pd.read_csv(filepath)
-        # Merge on workout_id, keeping existing data (no duplicates)
+        # Merge, keeping existing data (no duplicates)
         df = pd.concat([existing, df]).drop_duplicates(
-            subset=["workout_id"], keep="first"
+            subset=unique_cols, keep="first"
         )
         # Sort by date descending
         df = df.sort_values("date", ascending=False)
@@ -337,7 +367,7 @@ def generate_summary(
 ) -> str:
     """Generate summary markdown from workout data."""
     summary = "# Hevy Workout Summary\n\n"
-    summary += f"**Generated:** {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')}\n\n"
+    summary += f"**Generated:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}\n\n"
 
     if len(df) == 0:
         summary += "No workout data available.\n"
@@ -358,7 +388,9 @@ def generate_summary(
 
     # Weekly stats
     df["date"] = pd.to_datetime(df["date"])
-    this_week = df[df["date"] >= (datetime.utcnow() - timedelta(days=7))]
+    # Use timezone-naive comparison
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=7)
+    this_week = df[df["date"] >= cutoff]
 
     summary += "## 📈 This Week\n\n"
     summary += f"**Workouts:** {len(this_week)}\n"
@@ -425,13 +457,19 @@ def fetch_and_sync(
         print(f"✅ Fetched {len(templates)} exercise templates")
 
     # Process workouts
-    df, latest_summary, prs = process_workouts(workouts, templates)
+    df, df_exercises, latest_summary, prs = process_workouts(workouts, templates)
 
-    # Save CSV
+    # Save workout summary CSV
     csv_path = data_dir / "hevy_workouts.csv"
     save_csv(df, csv_path)
     if verbose:
-        print(f"💾 Saved CSV: {csv_path}")
+        print(f"💾 Saved workouts CSV: {csv_path}")
+    
+    # Save detailed exercises CSV
+    exercises_csv_path = data_dir / "hevy_exercises.csv"
+    save_csv(df_exercises, exercises_csv_path, unique_cols=["workout_id", "exercise", "set_index"])
+    if verbose:
+        print(f"💾 Saved exercises CSV: {exercises_csv_path}")
 
     # Save latest pull JSON
     json_path = data_dir / "hevy_last_pull.json"
