@@ -1,0 +1,12 @@
+[project]
+name = "claw-skill-hevy"
+version = "0.1.0"
+description = "Hevy workout sync scripts for Clawdbot"
+requires-python = ">=3.12"
+dependencies = [
+  "pandas>=2.0.0",
+  "requests>=2.31.0",
+]
+
+[tool.uv]
+package = false
